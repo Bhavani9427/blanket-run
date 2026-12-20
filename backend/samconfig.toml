@@ -1,0 +1,14 @@
+version = 0.1
+
+[default.global.parameters]
+stack_name = "blanket-run-dev"
+region = "ap-southeast-2"
+profile = "BlanketRun"
+
+[default.deploy.parameters]
+resolve_s3 = true
+s3_prefix = "blanket-run-dev"
+capabilities = "CAPABILITY_IAM"
+confirm_changeset = true
+fail_on_empty_changeset = false
+parameter_overrides = "EnvironmentName=dev AllowedOrigins=\"http://localhost:5173,https://blanket-run-frontend-bxbnnf.amplify.app\""

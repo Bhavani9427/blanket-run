@@ -1,0 +1,922 @@
+AWSTemplateFormatVersion: "2010-09-09"
+Transform: AWS::Serverless-2016-10-31
+Description: >
+  Blanket Run - Winter-Relief Donation and Logistics Management Platform (Phase 0 Scaffold).
+  All resources reside strictly in ap-southeast-2 (Sydney).
+
+Parameters:
+  EnvironmentName:
+    Type: String
+    Default: dev
+    AllowedValues:
+      - dev
+      - staging
+      - prod
+  AllowedOrigins:
+    Type: CommaDelimitedList
+    Default: "http://localhost:5173"
+    Description: Comma-separated allowed CORS origins (localhost for dev + Amplify URL after hosting setup).
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Timeout: 15
+    MemorySize: 256
+    Architectures:
+      - x86_64
+    Environment:
+      Variables:
+        ENVIRONMENT: !Ref EnvironmentName
+        LOG_LEVEL: INFO
+        DONATIONS_TABLE: !Ref DonationsTable
+        CENTRE_INVENTORY_TABLE: !Ref CentreInventoryTable
+        SHELTER_REQUESTS_TABLE: !Ref ShelterRequestsTable
+        ALLOCATIONS_TABLE: !Ref AllocationsTable
+        IDEMPOTENCY_TABLE: !Ref IdempotencyKeysTable
+        AUDIT_EVENTS_TABLE: !Ref AuditEventsTable
+        PROOFS_BUCKET: !Ref ProofsBucket
+        ALERTS_TOPIC_ARN: !Ref AlertsTopic
+
+Resources:
+  # ============================================================================
+  # Amazon Cognito (User Pool, Public PKCE App Client, RBAC Groups)
+  # ============================================================================
+  BlanketRunUserPool:
+    Type: AWS::Cognito::UserPool
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      UserPoolName: !Sub "${AWS::StackName}-users"
+      UsernameAttributes:
+        - email
+      AutoVerifiedAttributes:
+        - email
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 10
+          RequireLowercase: true
+          RequireUppercase: true
+          RequireNumbers: true
+          RequireSymbols: true
+      AdminCreateUserConfig:
+        AllowAdminCreateUserOnly: false
+      Schema:
+        - Name: account_type
+          AttributeDataType: String
+          Mutable: true
+          Required: false
+      LambdaConfig:
+        PostConfirmation: !GetAtt PostConfirmationFunction.Arn
+
+  BlanketRunUserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: !Sub "${AWS::StackName}-spa-client"
+      UserPoolId: !Ref BlanketRunUserPool
+      GenerateSecret: false
+      ExplicitAuthFlows:
+        - ALLOW_USER_SRP_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+      AllowedOAuthFlowsUserPoolClient: true
+      AllowedOAuthFlows:
+        - code
+      AllowedOAuthScopes:
+        - openid
+        - email
+        - profile
+      SupportedIdentityProviders:
+        - COGNITO
+      CallbackURLs:
+        - http://localhost:5173/
+      LogoutURLs:
+        - http://localhost:5173/
+      PreventUserExistenceErrors: ENABLED
+      EnableTokenRevocation: true
+      AccessTokenValidity: 60
+      IdTokenValidity: 60
+      RefreshTokenValidity: 7
+      TokenValidityUnits:
+        AccessToken: minutes
+        IdToken: minutes
+        RefreshToken: days
+
+  DonorGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: Donor
+      Description: Self-registered donors pledging winter-relief items.
+      UserPoolId: !Ref BlanketRunUserPool
+      Precedence: 40
+
+  RequesterGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: Requester
+      Description: Self-registered requesters submitting and tracking blanket requests.
+      UserPoolId: !Ref BlanketRunUserPool
+      Precedence: 35
+
+  VolunteerGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: Volunteer
+      Description: Verified volunteers claiming and executing delivery tasks.
+      UserPoolId: !Ref BlanketRunUserPool
+      Precedence: 30
+
+  CentreManagerGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: CentreManager
+      Description: Scoped collection-centre coordinators managing intake, allocations, and reductions.
+      UserPoolId: !Ref BlanketRunUserPool
+      Precedence: 20
+
+  AdminGroup:
+    Type: AWS::Cognito::UserPoolGroup
+    Properties:
+      GroupName: Admin
+      Description: Platform administrators provisioned out-of-band.
+      UserPoolId: !Ref BlanketRunUserPool
+      Precedence: 10
+
+  PostConfirmationLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-post-confirmation"
+      RetentionInDays: 14
+
+  PostConfirmationFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/
+      Handler: post_confirmation.handler.lambda_handler
+      Description: Assigns newly confirmed self-registered users exclusively to Donor or Requester.
+      LoggingConfig:
+        LogGroup: !Ref PostConfirmationLogGroup
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - cognito-idp:AdminAddUserToGroup
+              Resource: !Sub "arn:aws:cognito-idp:${AWS::Region}:${AWS::AccountId}:userpool/*"
+
+  PostConfirmationCognitoPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref PostConfirmationFunction
+      Action: lambda:InvokeFunction
+      Principal: cognito-idp.amazonaws.com
+      SourceAccount: !Ref AWS::AccountId
+
+  # ============================================================================
+  # Amazon API Gateway HTTP API (v2) with Native Cognito JWT Authorizer
+  # ============================================================================
+  BlanketRunHttpApi:
+    Type: AWS::Serverless::HttpApi
+    Properties:
+      StageName: $default
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 100
+        ThrottlingRateLimit: 50
+      CorsConfiguration:
+        AllowOrigins: !Ref AllowedOrigins
+        AllowMethods:
+          - GET
+          - POST
+          - PATCH
+          - OPTIONS
+        AllowHeaders:
+          - Authorization
+          - Content-Type
+          - Idempotency-Key
+        MaxAge: 600
+      Auth:
+        DefaultAuthorizer: CognitoJwtAuthorizer
+        Authorizers:
+          CognitoJwtAuthorizer:
+            IdentitySource: "$request.header.Authorization"
+            JwtConfiguration:
+              issuer: !Sub "https://cognito-idp.${AWS::Region}.amazonaws.com/${BlanketRunUserPool}"
+              audience:
+                - !Ref BlanketRunUserPoolClient
+
+  # ============================================================================
+  # Amazon DynamoDB (6 Focused Tables, On-Demand Billing, Encryption at Rest)
+  # ============================================================================
+  DonationsTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub "${AWS::StackName}-Donations"
+      BillingMode: PAY_PER_REQUEST
+      SSESpecification:
+        SSEEnabled: true
+      AttributeDefinitions:
+        - AttributeName: donation_id
+          AttributeType: S
+        - AttributeName: donor_id
+          AttributeType: S
+        - AttributeName: created_at
+          AttributeType: S
+        - AttributeName: centre_id
+          AttributeType: S
+        - AttributeName: status_created_at
+          AttributeType: S
+      KeySchema:
+        - AttributeName: donation_id
+          KeyType: HASH
+      GlobalSecondaryIndexes:
+        - IndexName: ByDonor
+          KeySchema:
+            - AttributeName: donor_id
+              KeyType: HASH
+            - AttributeName: created_at
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+        - IndexName: ByCentreStatus
+          KeySchema:
+            - AttributeName: centre_id
+              KeyType: HASH
+            - AttributeName: status_created_at
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+
+  CentreInventoryTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub "${AWS::StackName}-CentreInventory"
+      BillingMode: PAY_PER_REQUEST
+      SSESpecification:
+        SSEEnabled: true
+      AttributeDefinitions:
+        - AttributeName: centre_id
+          AttributeType: S
+        - AttributeName: item_type
+          AttributeType: S
+        - AttributeName: zone_centre_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: centre_id
+          KeyType: HASH
+        - AttributeName: item_type
+          KeyType: RANGE
+      GlobalSecondaryIndexes:
+        - IndexName: ByItemTypeZone
+          KeySchema:
+            - AttributeName: item_type
+              KeyType: HASH
+            - AttributeName: zone_centre_id
+              KeyType: RANGE
+          Projection:
+            ProjectionType: INCLUDE
+            NonKeyAttributes:
+              - centre_name
+              - available_qty
+              - lat
+              - lng
+
+  ShelterRequestsTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub "${AWS::StackName}-ShelterRequests"
+      BillingMode: PAY_PER_REQUEST
+      SSESpecification:
+        SSEEnabled: true
+      AttributeDefinitions:
+        - AttributeName: shelter_id
+          AttributeType: S
+        - AttributeName: request_id
+          AttributeType: S
+        - AttributeName: open_status
+          AttributeType: S
+        - AttributeName: urgency_created
+          AttributeType: S
+        - AttributeName: created_by
+          AttributeType: S
+        - AttributeName: created_at
+          AttributeType: S
+      KeySchema:
+        - AttributeName: shelter_id
+          KeyType: HASH
+        - AttributeName: request_id
+          KeyType: RANGE
+      GlobalSecondaryIndexes:
+        - IndexName: OpenRequestsByStatus
+          KeySchema:
+            - AttributeName: open_status
+              KeyType: HASH
+            - AttributeName: urgency_created
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+        - IndexName: RequestsByCreator
+          KeySchema:
+            - AttributeName: created_by
+              KeyType: HASH
+            - AttributeName: created_at
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+
+  AllocationsTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub "${AWS::StackName}-Allocations"
+      BillingMode: PAY_PER_REQUEST
+      SSESpecification:
+        SSEEnabled: true
+      AttributeDefinitions:
+        - AttributeName: allocation_id
+          AttributeType: S
+        - AttributeName: record_sk
+          AttributeType: S
+        - AttributeName: task_status
+          AttributeType: S
+        - AttributeName: created_at
+          AttributeType: S
+        - AttributeName: volunteer_id
+          AttributeType: S
+        - AttributeName: request_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: allocation_id
+          KeyType: HASH
+        - AttributeName: record_sk
+          KeyType: RANGE
+      GlobalSecondaryIndexes:
+        - IndexName: TasksByStatusCreated
+          KeySchema:
+            - AttributeName: task_status
+              KeyType: HASH
+            - AttributeName: created_at
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+        - IndexName: TasksByVolunteer
+          KeySchema:
+            - AttributeName: volunteer_id
+              KeyType: HASH
+            - AttributeName: created_at
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+        - IndexName: AllocationsByRequest
+          KeySchema:
+            - AttributeName: request_id
+              KeyType: HASH
+            - AttributeName: created_at
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+
+  IdempotencyKeysTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub "${AWS::StackName}-IdempotencyKeys"
+      BillingMode: PAY_PER_REQUEST
+      SSESpecification:
+        SSEEnabled: true
+      AttributeDefinitions:
+        - AttributeName: idempotency_key
+          AttributeType: S
+      KeySchema:
+        - AttributeName: idempotency_key
+          KeyType: HASH
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+
+  AuditEventsTable:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub "${AWS::StackName}-AuditEvents"
+      BillingMode: PAY_PER_REQUEST
+      SSESpecification:
+        SSEEnabled: true
+      AttributeDefinitions:
+        - AttributeName: entity_key
+          AttributeType: S
+        - AttributeName: event_sk
+          AttributeType: S
+        - AttributeName: actor_id
+          AttributeType: S
+        - AttributeName: event_type
+          AttributeType: S
+      KeySchema:
+        - AttributeName: entity_key
+          KeyType: HASH
+        - AttributeName: event_sk
+          KeyType: RANGE
+      GlobalSecondaryIndexes:
+        - IndexName: ByActorTime
+          KeySchema:
+            - AttributeName: actor_id
+              KeyType: HASH
+            - AttributeName: event_sk
+              KeyType: RANGE
+          Projection:
+            ProjectionType: ALL
+        - IndexName: ByEventTypeTime
+          KeySchema:
+            - AttributeName: event_type
+              KeyType: HASH
+            - AttributeName: event_sk
+              KeyType: RANGE
+          Projection:
+            ProjectionType: INCLUDE
+            NonKeyAttributes:
+              - actor_id
+              - actor_role
+              - reason
+              - correlation_id
+              - created_at
+      TimeToLiveSpecification:
+        AttributeName: ttl
+        Enabled: true
+
+  # ============================================================================
+  # Amazon S3 (Private Proof-of-Delivery Bucket) & Amazon SNS (Encrypted Alerts)
+  # ============================================================================
+  ProofsBucket:
+    Type: AWS::S3::Bucket
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub "${AWS::StackName}-proofs-${AWS::AccountId}-${AWS::Region}"
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      VersioningConfiguration:
+        Status: Enabled
+      CorsConfiguration:
+        CorsRules:
+          - AllowedOrigins: !Ref AllowedOrigins
+            AllowedMethods:
+              - PUT
+              - GET
+            AllowedHeaders:
+              - Content-Type
+            MaxAge: 600
+
+  ProofsBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref ProofsBucket
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: "*"
+            Action: "s3:*"
+            Resource:
+              - !GetAtt ProofsBucket.Arn
+              - !Sub "${ProofsBucket.Arn}/*"
+            Condition:
+              Bool:
+                "aws:SecureTransport": false
+
+  AlertsTopic:
+    Type: AWS::SNS::Topic
+    Properties:
+      TopicName: !Sub "${AWS::StackName}-alerts"
+      KmsMasterKeyId: alias/aws/sns
+
+  # ============================================================================
+  # Four Domain Python 3.12 AWS Lambda Functions (Least-Privilege IAM)
+  # ============================================================================
+  DonationsLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-donations"
+      RetentionInDays: 14
+
+  DonationsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/
+      Handler: donations.handler.lambda_handler
+      Description: Handles health, centre inventory reads, donation pledges, and intake transactions.
+      LoggingConfig:
+        LogGroup: !Ref DonationsLogGroup
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
+                - dynamodb:Query
+              Resource:
+                - !GetAtt DonationsTable.Arn
+                - !Sub "${DonationsTable.Arn}/index/*"
+                - !GetAtt CentreInventoryTable.Arn
+                - !Sub "${CentreInventoryTable.Arn}/index/*"
+            - Effect: Allow
+              Action:
+                - dynamodb:ConditionCheckItem
+              Resource:
+                - !GetAtt CentreInventoryTable.Arn
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+              Resource:
+                - !GetAtt IdempotencyKeysTable.Arn
+            - Effect: Allow
+              Action:
+                - dynamodb:PutItem
+                - dynamodb:Query
+              Resource:
+                - !GetAtt AuditEventsTable.Arn
+                - !Sub "${AuditEventsTable.Arn}/index/*"
+      Events:
+        HealthCheck:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BlanketRunHttpApi
+            Path: /health
+            Method: GET
+            Auth:
+              Authorizer: NONE
+        GetMe:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BlanketRunHttpApi
+            Path: /me
+            Method: GET
+        ListCentres:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BlanketRunHttpApi
+            Path: /centres
+            Method: GET
+            Auth:
+              Authorizer: NONE
+        AdminListCentres:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BlanketRunHttpApi
+            Path: /admin/centres
+            Method: GET
+        GetCentre:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BlanketRunHttpApi
+            Path: /centres/{id}
+            Method: GET
+            Auth:
+              Authorizer: NONE
+        CreateCentre:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BlanketRunHttpApi
+            Path: /centres
+            Method: POST
+        UpdateCentre:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BlanketRunHttpApi
+            Path: /centres/{id}
+            Method: PATCH
+        ListCentreDonations:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BlanketRunHttpApi
+            Path: /centres/{id}/donations
+            Method: GET
+        CreateDonation:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BlanketRunHttpApi
+            Path: /donations
+            Method: POST
+        ListMyDonations:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BlanketRunHttpApi
+            Path: /donations/my
+            Method: GET
+        GetDonation:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BlanketRunHttpApi
+            Path: /donations/{id}
+            Method: GET
+        ReceiveDonation:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BlanketRunHttpApi
+            Path: /donations/{id}/receive
+            Method: POST
+        CancelDonation:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BlanketRunHttpApi
+            Path: /donations/{id}/cancel
+            Method: POST
+
+  SheltersMatchingLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-shelters-matching"
+      RetentionInDays: 14
+
+  SheltersMatchingFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/
+      Handler: shelters_matching.handler.lambda_handler
+      Timeout: 25
+      Description: Handles shelter requests, requirement reductions, and intelligent matching recommendations.
+      LoggingConfig:
+        LogGroup: !Ref SheltersMatchingLogGroup
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
+                - dynamodb:Query
+              Resource:
+                - !GetAtt ShelterRequestsTable.Arn
+                - !Sub "${ShelterRequestsTable.Arn}/index/*"
+                - !GetAtt CentreInventoryTable.Arn
+                - !Sub "${CentreInventoryTable.Arn}/index/*"
+                - !GetAtt AllocationsTable.Arn
+                - !Sub "${AllocationsTable.Arn}/index/*"
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+              Resource:
+                - !GetAtt IdempotencyKeysTable.Arn
+            - Effect: Allow
+              Action:
+                - dynamodb:PutItem
+                - dynamodb:Query
+              Resource:
+                - !GetAtt AuditEventsTable.Arn
+                - !Sub "${AuditEventsTable.Arn}/index/*"
+      Events:
+        ListMyShelterRequests:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BlanketRunHttpApi
+            Path: /shelters/requests/my
+            Method: GET
+        ListShelterRequests:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BlanketRunHttpApi
+            Path: /shelters/requests
+            Method: GET
+        CreateShelterRequest:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BlanketRunHttpApi
+            Path: /shelters/requests
+            Method: POST
+        UpdateShelterRequest:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BlanketRunHttpApi
+            Path: /shelters/{sid}/requests/{rid}
+            Method: PATCH
+        ReduceShelterRequest:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BlanketRunHttpApi
+            Path: /shelters/{sid}/requests/{rid}/reduce
+            Method: POST
+        RecommendMatches:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BlanketRunHttpApi
+            Path: /matching/recommend
+            Method: POST
+
+  AllocationsLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-allocations"
+      RetentionInDays: 14
+
+  AllocationsFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/
+      Handler: allocations.handler.lambda_handler
+      Timeout: 25
+      Description: Handles AllocationRun execution/retry, task splitting, release, controlled cancellation, claim, unclaim, and pickup.
+      LoggingConfig:
+        LogGroup: !Ref AllocationsLogGroup
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
+                - dynamodb:Query
+              Resource:
+                - !GetAtt AllocationsTable.Arn
+                - !Sub "${AllocationsTable.Arn}/index/*"
+                - !GetAtt CentreInventoryTable.Arn
+                - !Sub "${CentreInventoryTable.Arn}/index/*"
+                - !GetAtt ShelterRequestsTable.Arn
+                - !Sub "${ShelterRequestsTable.Arn}/index/*"
+            - Effect: Allow
+              Action:
+                - dynamodb:ConditionCheckItem
+              Resource:
+                - !GetAtt CentreInventoryTable.Arn
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+                - dynamodb:UpdateItem
+              Resource:
+                - !GetAtt IdempotencyKeysTable.Arn
+            - Effect: Allow
+              Action:
+                - dynamodb:PutItem
+                - dynamodb:Query
+              Resource:
+                - !GetAtt AuditEventsTable.Arn
+                - !Sub "${AuditEventsTable.Arn}/index/*"
+            - Effect: Allow
+              Action:
+                - sns:Publish
+              Resource: !Ref AlertsTopic
+      Events:
+        CreateAllocationRun:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BlanketRunHttpApi
+            Path: /allocation-runs
+            Method: POST
+        GetAllocationRun:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BlanketRunHttpApi
+            Path: /allocation-runs/{run_id}
+            Method: GET
+        RetryAllocationRun:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BlanketRunHttpApi
+            Path: /allocation-runs/{run_id}/retry
+            Method: POST
+        GetAllocation:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BlanketRunHttpApi
+            Path: /allocations/{aid}
+            Method: GET
+        SplitTask:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BlanketRunHttpApi
+            Path: /allocations/{aid}/tasks/{tid}/split
+            Method: POST
+        ReleaseTask:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BlanketRunHttpApi
+            Path: /allocations/{aid}/tasks/{tid}/release
+            Method: POST
+        CancelTask:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BlanketRunHttpApi
+            Path: /allocations/{aid}/tasks/{tid}/cancel
+            Method: POST
+        ListTasks:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BlanketRunHttpApi
+            Path: /tasks
+            Method: GET
+        ClaimTask:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BlanketRunHttpApi
+            Path: /allocations/{aid}/tasks/{tid}/claim
+            Method: POST
+        UnclaimTask:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BlanketRunHttpApi
+            Path: /allocations/{aid}/tasks/{tid}/unclaim
+            Method: POST
+        PickupTask:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BlanketRunHttpApi
+            Path: /allocations/{aid}/tasks/{tid}/pickup
+            Method: POST
+
+  MediaLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub "/aws/lambda/${AWS::StackName}-media"
+      RetentionInDays: 14
+
+  MediaFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: src/
+      Handler: media.handler.lambda_handler
+      Description: Handles S3 presigned proof URLs, delivery confirmation transactions, and audit queries.
+      LoggingConfig:
+        LogGroup: !Ref MediaLogGroup
+      Policies:
+        - Statement:
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:UpdateItem
+                - dynamodb:Query
+              Resource:
+                - !GetAtt AllocationsTable.Arn
+                - !Sub "${AllocationsTable.Arn}/index/*"
+                - !GetAtt CentreInventoryTable.Arn
+                - !GetAtt ShelterRequestsTable.Arn
+            - Effect: Allow
+              Action:
+                - dynamodb:GetItem
+                - dynamodb:PutItem
+              Resource:
+                - !GetAtt IdempotencyKeysTable.Arn
+            - Effect: Allow
+              Action:
+                - dynamodb:PutItem
+                - dynamodb:Query
+              Resource:
+                - !GetAtt AuditEventsTable.Arn
+                - !Sub "${AuditEventsTable.Arn}/index/*"
+            - Effect: Allow
+              Action:
+                - s3:PutObject
+                - s3:GetObject
+              Resource: !Sub "${ProofsBucket.Arn}/proofs/*"
+            - Effect: Allow
+              Action:
+                - sns:Publish
+              Resource: !Ref AlertsTopic
+      Events:
+        GetProofUploadUrl:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BlanketRunHttpApi
+            Path: /allocations/{aid}/tasks/{tid}/proof-url
+            Method: POST
+        ConfirmDelivery:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BlanketRunHttpApi
+            Path: /allocations/{aid}/tasks/{tid}/deliver
+            Method: POST
+        QueryAuditEvents:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref BlanketRunHttpApi
+            Path: /audit-events
+            Method: GET
+
+Outputs:
+  HttpApiUrl:
+    Description: HTTP API endpoint URL in ap-southeast-2
+    Value: !Sub "https://${BlanketRunHttpApi}.execute-api.${AWS::Region}.amazonaws.com"
+  UserPoolId:
+    Description: Cognito User Pool ID
+    Value: !Ref BlanketRunUserPool
+  UserPoolClientId:
+    Description: Cognito Public SPA App Client ID
+    Value: !Ref BlanketRunUserPoolClient
+  ProofsBucketName:
+    Description: Private S3 bucket for delivery proof photos
+    Value: !Ref ProofsBucket
+  AlertsTopicArn:
+    Description: SNS topic ARN for notifications
+    Value: !Ref AlertsTopic

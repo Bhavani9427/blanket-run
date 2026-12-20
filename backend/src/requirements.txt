@@ -1,0 +1,2 @@
+# Runtime dependencies (boto3 is provided by AWS Lambda Python 3.12 runtime)
+# Add boto3 to requirements-dev.txt for local tests.

@@ -1,0 +1,35 @@
+# Dependencies & Virtual Environments
+node_modules/
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+htmlcov/
+
+# Build & SAM Artifacts
+dist/
+frontend/dist/
+.aws-sam/
+backend/.aws-sam/
+*.tsbuildinfo
+
+# Local Environment & Credential Files
+.env
+.env.*
+!.env.example
+!backend/.env.example
+!frontend/.env.example
+frontend/.env
+backend/.env
+*.pem
+*.key
+*.p12
+*.pfx
+*.secret
+
+# OS & Logs
+.DS_Store
+Thumbs.db
+*.log

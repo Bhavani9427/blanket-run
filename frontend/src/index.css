@@ -1,0 +1,51 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+@layer base {
+  body {
+    @apply bg-[#F8F7F2] text-[#172820] font-sans antialiased;
+  }
+}
+
+@layer components {
+  .br-card {
+    @apply rounded-2xl border border-[#E6E2D8] bg-white shadow-[0_1px_3px_rgba(23,40,32,0.04)];
+  }
+
+  .br-card-subtle {
+    @apply rounded-xl border border-[#E6E2D8] bg-[#F8F7F2];
+  }
+
+  .br-btn-primary {
+    @apply inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#073B2A] px-4 py-2.5 text-sm font-semibold text-white shadow-sm transition-colors hover:bg-[#176B45] focus:outline-none focus:ring-2 focus:ring-[#176B45]/40 disabled:cursor-not-allowed disabled:opacity-50;
+  }
+
+  .br-btn-accent {
+    @apply inline-flex items-center justify-center gap-1.5 rounded-xl bg-[#176B45] px-4 py-2.5 text-sm font-semibold text-white shadow-sm transition-colors hover:bg-[#073B2A] focus:outline-none focus:ring-2 focus:ring-[#176B45]/40 disabled:cursor-not-allowed disabled:opacity-50;
+  }
+
+  .br-btn-secondary {
+    @apply inline-flex items-center justify-center gap-1.5 rounded-xl border border-[#D5CFC2] bg-white px-3.5 py-2 text-sm font-medium text-[#172820] transition-colors hover:bg-[#F2EFE8] focus:outline-none focus:ring-2 focus:ring-[#176B45]/30 disabled:cursor-not-allowed disabled:opacity-50;
+  }
+
+  .br-input {
+    @apply w-full rounded-xl border border-[#D5CFC2] bg-white px-3.5 py-2.5 text-sm text-[#172820] placeholder:text-[#68766E] transition-colors focus:border-[#176B45] focus:outline-none focus:ring-2 focus:ring-[#176B45]/20 disabled:bg-[#F2EFE8] disabled:text-[#68766E];
+  }
+
+  .br-alert-success {
+    @apply rounded-xl border border-[#B7DFCE] bg-[#DCEFE8] p-3.5 text-xs font-medium text-[#073B2A];
+  }
+
+  .br-alert-error {
+    @apply rounded-xl border border-rose-200 bg-rose-50 p-3.5 text-xs font-medium text-rose-900;
+  }
+
+  .br-alert-warning {
+    @apply rounded-xl border border-[#E8C9A6] bg-[#F4E2CE] p-3.5 text-xs font-medium text-[#172820];
+  }
+
+  .br-alert-info {
+    @apply rounded-xl border border-[#B7DFCE] bg-[#DCEFE8] p-3.5 text-xs font-medium text-[#073B2A];
+  }
+}
